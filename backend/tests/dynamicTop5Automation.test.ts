@@ -150,7 +150,7 @@ describe('Dynamic ATP Top 5 Automation & Maintenance Suite', () => {
         SyncJobType.BACKFILL,
         expect.stringContaining('99999:'),
         expect.objectContaining({ reason: 'TOP5_ENTERED_SEASON_BACKFILL', priority: 1 }),
-        7
+        30
       );
     });
 
@@ -513,7 +513,7 @@ describe('Dynamic ATP Top 5 Automation & Maintenance Suite', () => {
         SyncJobType.BACKFILL,
         '87562:2026',
         expect.objectContaining({ reason: 'TOP5_STAYED_SEASON_BACKFILL', year: 2026, priority: 1 }),
-        14
+        30
       );
     });
   });
@@ -782,6 +782,294 @@ describe('Dynamic ATP Top 5 Automation & Maintenance Suite', () => {
     it('Scenario 12: Entire test suite runs using mocks with zero live RapidAPI calls', () => {
       // Validated by virtue of all tests using mocked responses or local repositories
       expect(true).toBe(true);
+    });
+  });
+
+  describe('6. Top 5 30-Day BACKFILL Freshness Policy & OR-Rule Coverage', () => {
+    interface StubSyncJob {
+      id: number;
+      type: SyncJobType;
+      targetKey: string;
+      status: SyncJobStatus;
+      finishedAt: Date | null;
+    }
+
+    function matchesSyncJobWhere(row: StubSyncJob, where: any): boolean {
+      if (!where) return true;
+      if (where.type && row.type !== where.type) return false;
+      if (where.targetKey && row.targetKey !== where.targetKey) return false;
+      if (Array.isArray(where.OR)) {
+        return where.OR.some((branch: any) => {
+          if (branch.status?.in && !branch.status.in.includes(row.status)) {
+            return false;
+          }
+          if (typeof branch.status === 'string' && row.status !== branch.status) {
+            return false;
+          }
+          if (branch.finishedAt) {
+            if (branch.finishedAt.not === null && row.finishedAt === null) {
+              return false;
+            }
+            if (branch.finishedAt.gte && (!row.finishedAt || row.finishedAt < branch.finishedAt.gte)) {
+              return false;
+            }
+          }
+          return true;
+        });
+      }
+      return true;
+    }
+
+    function setupSingleStayedTop5Sync(
+      externalId: number,
+      name: string,
+      country: string,
+      matchCount: number,
+      existingJobs: StubSyncJob[]
+    ) {
+      const rankingSyncService = new RankingSyncService();
+      const customRankings = {
+        data: [
+          { rank: 2, points: 9000, date: '2026-11-09', player: { id: externalId, name, country } },
+        ],
+      };
+
+      vi.spyOn(rankingSyncService as any, 'checkBudget').mockResolvedValue(true);
+      vi.spyOn(rankingRepository, 'getLatestRankingDate').mockResolvedValue(new Date('2026-11-02'));
+      vi.spyOn(rankingRepository, 'getCurrentTop100ExternalIds').mockResolvedValue(new Set([externalId]));
+      vi.spyOn(rankingRepository, 'upsertRanking').mockResolvedValue({} as any);
+      vi.spyOn(playerRepository, 'upsertFromRanking').mockResolvedValue({
+        id: externalId,
+        externalId,
+        name,
+      } as any);
+      vi.spyOn(prisma.player, 'findMany').mockResolvedValue([]);
+      vi.spyOn(prisma.player, 'findUnique').mockResolvedValue({
+        id: externalId,
+        externalId,
+        name,
+        birthday: new Date('2001-08-16'),
+        countryCode: country,
+        turnedPro: 2018,
+        careerStat: { id: 1, updatedAt: new Date() },
+        titles: [{ id: 1, updatedAt: new Date() }],
+      } as any);
+      vi.spyOn(prisma.match, 'count').mockResolvedValue(matchCount);
+
+      vi.spyOn(prisma.syncJob, 'findFirst').mockImplementation(async (args: any) => {
+        const hit = existingJobs.find((job) => matchesSyncJobWhere(job, args?.where));
+        return hit ? ({ id: hit.id } as any) : null;
+      });
+
+      const createJobSpy = vi.spyOn(syncRepository, 'createJob').mockResolvedValue({ id: 999 } as any);
+      vi.spyOn(syncRepository, 'updateJob').mockResolvedValue({} as any);
+
+      return { rankingSyncService, customRankings, createJobSpy };
+    }
+
+    it('queues BACKFILL when player has 34 matches and last COMPLETED BACKFILL is > 30 days ago', async () => {
+      const fortyDaysAgo = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
+      const { rankingSyncService, customRankings, createJobSpy } = setupSingleStayedTop5Sync(
+        68074,
+        'Carlos Alcaraz',
+        'ESP',
+        34,
+        [
+          {
+            id: 10,
+            type: SyncJobType.BACKFILL,
+            targetKey: '68074:2026',
+            status: SyncJobStatus.COMPLETED,
+            finishedAt: fortyDaysAgo,
+          },
+        ]
+      );
+
+      await rankingSyncService.sync(customRankings);
+
+      expect(createJobSpy).toHaveBeenCalledWith(
+        SyncJobType.BACKFILL,
+        '68074:2026',
+        expect.objectContaining({ reason: 'TOP5_STAYED_SEASON_FRESHNESS', year: 2026, priority: 2 })
+      );
+    });
+
+    it('does NOT re-queue BACKFILL when player has 83 matches and BACKFILL COMPLETED within 30 days', async () => {
+      const fiveDaysAgo = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000);
+      const { rankingSyncService, customRankings, createJobSpy } = setupSingleStayedTop5Sync(
+        24008,
+        'Alexander Zverev',
+        'GER',
+        83,
+        [
+          {
+            id: 11,
+            type: SyncJobType.BACKFILL,
+            targetKey: '24008:2026',
+            status: SyncJobStatus.COMPLETED,
+            finishedAt: fiveDaysAgo,
+          },
+        ]
+      );
+
+      await rankingSyncService.sync(customRankings);
+
+      expect(createJobSpy).not.toHaveBeenCalledWith(
+        SyncJobType.BACKFILL,
+        '24008:2026',
+        expect.anything()
+      );
+    });
+
+    it('does NOT duplicate PENDING BACKFILL job and allows existing job continuation', async () => {
+      const { rankingSyncService, customRankings, createJobSpy } = setupSingleStayedTop5Sync(
+        87562,
+        'Ben Shelton',
+        'USA',
+        6,
+        [
+          {
+            id: 12,
+            type: SyncJobType.BACKFILL,
+            targetKey: '87562:2026',
+            status: SyncJobStatus.PENDING,
+            finishedAt: null,
+          },
+        ]
+      );
+
+      await rankingSyncService.sync(customRankings);
+
+      expect(createJobSpy).not.toHaveBeenCalledWith(
+        SyncJobType.BACKFILL,
+        '87562:2026',
+        expect.anything()
+      );
+    });
+
+    it('does NOT create duplicate job when BACKFILL is currently RUNNING', async () => {
+      const { rankingSyncService, customRankings, createJobSpy } = setupSingleStayedTop5Sync(
+        22807,
+        'Daniil Medvedev',
+        'RUS',
+        3,
+        [
+          {
+            id: 13,
+            type: SyncJobType.BACKFILL,
+            targetKey: '22807:2026',
+            status: SyncJobStatus.RUNNING,
+            finishedAt: null,
+          },
+        ]
+      );
+
+      await rankingSyncService.sync(customRankings);
+
+      expect(createJobSpy).not.toHaveBeenCalledWith(
+        SyncJobType.BACKFILL,
+        '22807:2026',
+        expect.anything()
+      );
+    });
+
+    it('queues BACKFILL when player has 47 matches but no reliable COMPLETED history (none, FAILED only, or null finishedAt)', async () => {
+      // Case A: zero BACKFILL jobs in history
+      const setupNone = setupSingleStayedTop5Sync(47275, 'Jannik Sinner', 'ITA', 47, []);
+      await setupNone.rankingSyncService.sync(setupNone.customRankings);
+      expect(setupNone.createJobSpy).toHaveBeenCalledWith(
+        SyncJobType.BACKFILL,
+        '47275:2026',
+        expect.objectContaining({ reason: 'TOP5_STAYED_SEASON_FRESHNESS', year: 2026, priority: 2 })
+      );
+
+      vi.restoreAllMocks();
+
+      // Case B: FAILED + untrusted COMPLETED with finishedAt=null
+      const setupUntrusted = setupSingleStayedTop5Sync(47275, 'Jannik Sinner', 'ITA', 47, [
+        {
+          id: 14,
+          type: SyncJobType.BACKFILL,
+          targetKey: '47275:2026',
+          status: SyncJobStatus.FAILED,
+          finishedAt: new Date(),
+        },
+        {
+          id: 15,
+          type: SyncJobType.BACKFILL,
+          targetKey: '47275:2026',
+          status: SyncJobStatus.COMPLETED,
+          finishedAt: null,
+        },
+      ]);
+      await setupUntrusted.rankingSyncService.sync(setupUntrusted.customRankings);
+      expect(setupUntrusted.createJobSpy).toHaveBeenCalledWith(
+        SyncJobType.BACKFILL,
+        '47275:2026',
+        expect.objectContaining({ reason: 'TOP5_STAYED_SEASON_FRESHNESS', year: 2026, priority: 2 })
+      );
+    });
+
+    it('OR-rule: backfilling lower-ranked Top 5 player ingests H2H matches shared with higher-ranked Top 5 players idempotently', async () => {
+      vi.spyOn(matchSyncService as any, 'checkBudget').mockResolvedValue(true);
+      vi.spyOn(playerRepository, 'findByExternalId').mockResolvedValue({
+        id: 4,
+        externalId: 87562,
+      } as any);
+      vi.spyOn(playerRepository, 'upsertFromExternal').mockImplementation(async (extId, data) => ({
+        id: extId,
+        externalId: extId,
+        name: data.name,
+      } as any));
+
+      const upsertMatchSpy = vi
+        .spyOn(matchRepository, 'upsertMatch')
+        .mockImplementation(async (extMatchId) => ({ id: extMatchId } as any));
+      vi.spyOn(syncRepository, 'createJob').mockResolvedValue({ id: 501 } as any);
+      vi.spyOn(syncRepository, 'updateJob').mockResolvedValue({} as any);
+
+      vi.spyOn(tennisApiClient, 'getPlayerPastMatches').mockResolvedValue({
+        hasNextPage: false,
+        data: [
+          {
+            matchId: 53531798,
+            date: '2026-11-12',
+            player1: { id: 87562, name: 'Ben Shelton' },
+            player2: { id: 68074, name: 'Carlos Alcaraz' },
+            winnerId: 68074,
+            result: '6-7 3-6',
+          },
+          {
+            matchId: 53531799,
+            date: '2026-11-10',
+            player1: { id: 24008, name: 'Alexander Zverev' },
+            player2: { id: 87562, name: 'Ben Shelton' },
+            winnerId: 24008,
+            result: '7-6 6-4',
+          },
+        ],
+      });
+
+      const res = await matchSyncService.backfillPlayerSeason(87562, 2026, { maxPages: 1 });
+
+      expect(res.requestsUsed).toBe(1);
+      expect(res.totalMatches).toBe(2);
+      expect(upsertMatchSpy).toHaveBeenCalledWith(
+        53531798,
+        expect.objectContaining({
+          player1: { connect: { id: 87562 } },
+          player2: { connect: { id: 68074 } },
+          winner: { connect: { id: 68074 } },
+        })
+      );
+      expect(upsertMatchSpy).toHaveBeenCalledWith(
+        53531799,
+        expect.objectContaining({
+          player1: { connect: { id: 24008 } },
+          player2: { connect: { id: 87562 } },
+          winner: { connect: { id: 24008 } },
+        })
+      );
     });
   });
 });

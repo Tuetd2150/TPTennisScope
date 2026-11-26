@@ -393,8 +393,10 @@ export class RankingSyncService extends SyncService {
       }
     }
 
-    // 4. Season backfill if under baseline 10 matches for the ranking year
+    // 4. Season backfill governed by 30-day SyncJob freshness policy (not matchCount < 10).
+    // Players with >= 10 matches can still have a stale or partial season if BACKFILL never ran or expired.
     const currentYear = rankingDate.getFullYear();
+    const backfillFreshnessDays = 30;
     const matchCount = p
       ? await prisma.match.count({
           where: {
@@ -407,14 +409,16 @@ export class RankingSyncService extends SyncService {
         })
       : 0;
 
-    if (matchCount < 10) {
-      await syncRepository.createJobIfNeeded(
-        SyncJobType.BACKFILL,
-        `${externalId}:${currentYear}`,
-        { reason: `${prefix}_SEASON_BACKFILL`, year: currentYear, priority: 1 },
-        freshnessDays
-      );
-    }
+    await syncRepository.createJobIfNeeded(
+      SyncJobType.BACKFILL,
+      `${externalId}:${currentYear}`,
+      {
+        reason: matchCount < 10 ? `${prefix}_SEASON_BACKFILL` : `${prefix}_SEASON_FRESHNESS`,
+        year: currentYear,
+        priority: matchCount < 10 ? 1 : 2,
+      },
+      backfillFreshnessDays
+    );
   }
 }
 

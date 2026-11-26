@@ -1,3 +1,4 @@
+import { SyncJobType } from '@prisma/client';
 import { prisma } from '../../config/database';
 import { tennisApiClient } from '../../clients/tennisApi.client';
 import { profileSyncService } from './profileSync.service';
@@ -5,6 +6,7 @@ import { careerSyncService } from './careerSync.service';
 import { titlesSyncService } from './titlesSync.service';
 import { matchSyncService } from './matchSync.service';
 import { playerService } from '../players/player.service';
+import { syncRepository } from './sync.repository';
 
 export interface Top100AuditResult {
   rankingDate: Date | null;
@@ -359,6 +361,11 @@ export class PlayerEnrichmentService {
     const hasCareer = Boolean(player.careerStat);
     const titlesCount = player.titles.length;
     const matches2026Count = allMatches.length;
+    const hasRecentOrActiveBackfill = await syncRepository.hasRecentOrActiveJob(
+      SyncJobType.BACKFILL,
+      `${externalId}:${year}`,
+      30
+    );
 
     return {
       player: {
@@ -401,7 +408,7 @@ export class PlayerEnrichmentService {
         profile: !hasProfileComplete,
         career: !hasCareer,
         titles: titlesCount === 0,
-        season2026: matches2026Count < 10,
+        season2026: matches2026Count < 10 || !hasRecentOrActiveBackfill,
       },
     };
   }
@@ -638,6 +645,7 @@ export class PlayerEnrichmentService {
         !audit.hasProfileComplete ||
         !audit.hasCareer ||
         audit.titlesCount === 0 ||
+        audit.missingData.season2026 ||
         audit.matches2026Count < 10;
 
       if (needsEnrichment) {

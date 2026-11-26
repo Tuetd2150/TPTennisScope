@@ -139,6 +139,7 @@ export class SyncRepository {
           {
             status: SyncJobStatus.COMPLETED,
             finishedAt: {
+              not: null,
               gte: cutoff,
             },
           },

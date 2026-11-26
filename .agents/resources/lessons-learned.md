@@ -225,4 +225,12 @@ Khi một thử nghiệm tính năng (như local avatar caching) bị huỷ bỏ
 - Phân biệt logical call và HTTP retry attempts khi tính quota: ngay cả khi `match-sync` chặn pagination ở 1 trang (`pageSize=500`, 0 per-match stat calls), cơ chế retry của `TennisApiClient` (`MAX_RETRIES = 2` cho `500/502/503/504`/lỗi mạng) có thể dùng tới `1 + MAX_RETRIES = 3` quota reserves trong worst-case; tất cả đều đi qua `reserveRequest()`.
 - Điều kiện OR trong match tracking: trận đấu có ít nhất một tay vợt thuộc dynamic tier bắt buộc được ghi nhận, đảm bảo số liệu thi đấu luôn được cập nhật liên tục qua từng ngày.
 
+## 25. SyncJob Freshness Policy cho Season BACKFILL (Không dùng `matchCount < 10`)
+
+- Ngưỡng đếm số trận (`matchCount < 10`) không phát hiện được dữ liệu season bị thiếu một phần hoặc đã cũ trên Cloud/Neon khi một Dynamic Top 5 player đã tích luỹ được 34, 47 hoặc 83 trận từ lịch sử cũ nhưng chưa pernah `BACKFILL` trên DB hiện tại hoặc lần `BACKFILL` gần nhất đã quá hạn.
+- Bài học:
+  1. Đánh giá tính đầy đủ/tươi mới của season `BACKFILL` phải dựa trên lịch sử `SyncJob` (`type = BACKFILL`, `targetKey = "${externalId}:${year}"`) với cửa sổ `30` ngày: chưa có `COMPLETED` đáng tin cậy (`finishedAt != null` trong 30 ngày) -> queue; đang `PENDING` hoặc `RUNNING` -> giữ nguyên và chống duplicate; đã `COMPLETED` trong 30 ngày -> không queue lại; quá 30 ngày -> queue lại.
+  2. Mọi logic audit/queueing (`rankingSync.service.ts`, `playerEnrichment.service.ts`) phải dùng cùng `SyncJob` freshness gate thay cho giả định ngưỡng số lượng tĩnh, vẫn giữ `matchCount < 10` ở mức phân loại ưu tiên (`priority: 1` vs `2`).
+
+
 
