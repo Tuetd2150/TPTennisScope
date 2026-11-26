@@ -45,6 +45,60 @@ export class SyncRepository {
     });
   }
 
+  /**
+   * Returns pending jobs of the given type, prioritizing jobs whose targetKey
+   * is in prioritizedKeys before remaining jobs up to limit.
+   */
+  async getPrioritizedPendingJobs(
+    type: SyncJobType,
+    prioritizedKeys: string[],
+    limit: number = 10,
+    options?: { onlyPrioritized?: boolean }
+  ) {
+    if (limit <= 0) {
+      return [];
+    }
+
+    if (options?.onlyPrioritized && prioritizedKeys.length === 0) {
+      return [];
+    }
+
+    const priorityJobs =
+      prioritizedKeys.length > 0
+        ? await prisma.syncJob.findMany({
+            where: {
+              type,
+              status: SyncJobStatus.PENDING,
+              targetKey: { in: prioritizedKeys },
+            },
+            orderBy: { createdAt: 'asc' },
+            take: limit,
+          })
+        : [];
+
+    if (options?.onlyPrioritized) {
+      return priorityJobs;
+    }
+
+    const remainingLimit = limit - priorityJobs.length;
+    const otherJobs =
+      remainingLimit > 0
+        ? await prisma.syncJob.findMany({
+            where: {
+              type,
+              status: SyncJobStatus.PENDING,
+              ...(prioritizedKeys.length > 0
+                ? { targetKey: { notIn: prioritizedKeys } }
+                : {}),
+            },
+            orderBy: { createdAt: 'asc' },
+            take: remainingLimit,
+          })
+        : [];
+
+    return [...priorityJobs, ...otherJobs];
+  }
+
   async getApiRequestsUsed(quotaKey: string): Promise<number> {
     const result = await prisma.syncJob.aggregate({
       where: {

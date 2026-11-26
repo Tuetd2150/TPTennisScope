@@ -266,4 +266,6 @@ Khi user yêu cầu commit/push, ưu tiên skill `tennisscope-git-finish` và tu
 - **Serverless Anti-Overlap DB Lock**: Chống chạy trùng lặp trên serverless phải dùng database-backed lock (PostgreSQL `pg_try_advisory_lock`), không dựa vào boolean in-memory lock.
 - **Bảo tồn API_USAGE khi migrate**: Di chuyển dữ liệu lên Cloud PostgreSQL bắt buộc bảo tồn các bản ghi `API_USAGE` trong `SyncJob` của ngày hiện tại để tránh reset quota về 0.
 - **Preview Deployments Gate**: Mọi deploy dạng preview/staging (`VERCEL_ENV != 'production'`) bị cấm gọi RapidAPI live sync.
-- **Avatar Storage Caveat**: Filesystem của Vercel Serverless Function không có tính bền vững (non-persistent); task avatar vẫn PAUSED cho đến khi tích hợp Cloud Object Storage riêng.
+- **Persistent Storage Invariant**: Môi trường Vercel Serverless Function hoạt động trên ephemeral filesystem. Mọi thao tác ghi tệp cục bộ (như lưu avatar, static asset download vào `storage/`) đều vô nghĩa trên cloud và không có tính bền vững. Tuyệt đối không lưu production assets vào local filesystem; trường `imagePath` chỉ được cập nhật khi có Cloud Object Storage (như Vercel Blob / S3 / R2). Mọi UI component bắt buộc có fallback hoàn hảo khi asset vắng mặt.
+- **Experimental Feature Cleanup**: Khi một tính năng thử nghiệm bị tạm dừng hoặc không còn phù hợp kiến trúc sản xuất, toàn bộ dead code (scripts, tests, jobs, express static routes, local directory placeholders) phải được dọn dẹp triệt để. Tuyệt đối không để orphan PENDING jobs tích tụ trong database.
+

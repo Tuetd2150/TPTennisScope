@@ -116,6 +116,31 @@ export interface EnrichmentResult {
   };
 }
 
+export interface WorkerBatchSummary {
+  processed: number;
+  succeeded: number;
+  failed: number;
+  requestsUsed: number;
+}
+
+export interface ScheduledReconciliationResult {
+  runBudget: number;
+  remainingDailyBefore: number;
+  safetyBuffer: number;
+  totalRequestsUsed: number;
+  profiles: WorkerBatchSummary;
+  careers: WorkerBatchSummary;
+  titles: WorkerBatchSummary;
+  backfills: WorkerBatchSummary;
+}
+
+const EMPTY_BATCH_SUMMARY: WorkerBatchSummary = {
+  processed: 0,
+  succeeded: 0,
+  failed: 0,
+  requestsUsed: 0,
+};
+
 export class PlayerEnrichmentService {
   /**
    * Audit the Current Top 100 from the latest authoritative RankingSnapshot in PostgreSQL.
@@ -422,9 +447,7 @@ export class PlayerEnrichmentService {
         console.warn('[PlayerEnrichment] Reached maxRequests cap before Profile sync');
       } else if (await tennisApiClient.hasBudget(1)) {
         console.log(`[PlayerEnrichment] Syncing profile for ${beforeAudit.player.name} (${externalId})...`);
-        await profileSyncService.syncPlayerProfile(externalId, {
-          fetchImage: false,
-        });
+        await profileSyncService.syncPlayerProfile(externalId);
         requestsBreakdown.profile++;
         totalRequestsUsed++;
         endpointsCalled.push({
@@ -560,6 +583,180 @@ export class PlayerEnrichmentService {
         statCoveragePct,
         seasonAggregates,
       },
+    };
+  }
+
+  /**
+   * Dynamically audits all current Top 5 players from the latest RankingSnapshot.
+   */
+  async auditDynamicTop5(year: number = 2026): Promise<Array<PlayerAuditState>> {
+    const latestSnapshot = await prisma.rankingSnapshot.findFirst({
+      orderBy: { rankingDate: 'desc' },
+      select: { rankingDate: true },
+    });
+
+    if (!latestSnapshot) {
+      return [];
+    }
+
+    const top5Snapshots = await prisma.rankingSnapshot.findMany({
+      where: {
+        rankingDate: latestSnapshot.rankingDate,
+        rank: { lte: 5 },
+      },
+      orderBy: { rank: 'asc' },
+      include: { player: true },
+    });
+
+    const results: PlayerAuditState[] = [];
+    for (const snap of top5Snapshots) {
+      const state = await this.auditPlayer(snap.player.externalId, year);
+      results.push(state);
+    }
+    return results;
+  }
+
+  /**
+   * Enriches any incomplete data for current Dynamic Top 5 players.
+   * Completely quota-aware, stops safely if quota exhausted.
+   */
+  async enrichDynamicTop5(options?: EnrichmentOptions): Promise<Array<EnrichmentResult>> {
+    const audits = await this.auditDynamicTop5(options?.year ?? 2026);
+    const results: EnrichmentResult[] = [];
+
+    for (const audit of audits) {
+      if (!(await tennisApiClient.hasBudget(1))) {
+        console.warn('[PlayerEnrichment] API budget exhausted, stopping Dynamic Top 5 enrichment');
+        break;
+      }
+
+      const needsEnrichment =
+        options?.forceProfile ||
+        options?.forceCareer ||
+        options?.forceTitles ||
+        options?.forcePastMatches ||
+        !audit.hasProfileComplete ||
+        !audit.hasCareer ||
+        audit.titlesCount === 0 ||
+        audit.matches2026Count < 10;
+
+      if (needsEnrichment) {
+        const res = await this.enrichPlayer(audit.player.externalId, {
+          skipIfComplete: true,
+          ...options,
+        });
+        results.push(res);
+      }
+    }
+
+    return results;
+  }
+
+  /**
+   * Executes one quota-bounded reconciliation run across Profile, Career, Titles, and Backfill.
+   * Enforces a shared per-run request cap and reserves a daily safety buffer for match/ranking syncs.
+   * Dynamic Top 5 jobs always run before capped background Top 100 pending profile jobs.
+   */
+  async runScheduledReconciliation(options?: {
+    maxRunRequests?: number;
+    safetyBuffer?: number;
+    maxBackgroundProfiles?: number;
+  }): Promise<ScheduledReconciliationResult> {
+    const maxRunRequests = options?.maxRunRequests ?? 10;
+    const safetyBuffer = options?.safetyBuffer ?? 10;
+    const maxBackgroundProfiles = options?.maxBackgroundProfiles ?? 3;
+
+    const remainingDailyBefore = await tennisApiClient.getRemainingBudget();
+    const effectiveBudget = Math.max(0, remainingDailyBefore - safetyBuffer);
+    const runBudget = Math.min(maxRunRequests, effectiveBudget);
+
+    if (runBudget <= 0) {
+      console.log(
+        `[ScheduledReconcile] Skipping worker batch (remaining=${remainingDailyBefore}, safetyBuffer=${safetyBuffer}, runBudget=0)`
+      );
+      return {
+        runBudget: 0,
+        remainingDailyBefore,
+        safetyBuffer,
+        totalRequestsUsed: 0,
+        profiles: { ...EMPTY_BATCH_SUMMARY },
+        careers: { ...EMPTY_BATCH_SUMMARY },
+        titles: { ...EMPTY_BATCH_SUMMARY },
+        backfills: { ...EMPTY_BATCH_SUMMARY },
+      };
+    }
+
+    let budgetLeft = runBudget;
+
+    // Phase 1: Dynamic Top 5 priority across Profile -> Career -> Titles -> Backfill
+    const top5Profiles =
+      budgetLeft > 0
+        ? await profileSyncService.processPendingProfiles(Math.min(5, budgetLeft), {
+            onlyTop5: true,
+            maxRequests: budgetLeft,
+          })
+        : { ...EMPTY_BATCH_SUMMARY };
+    budgetLeft = Math.max(0, budgetLeft - top5Profiles.requestsUsed);
+
+    const careers =
+      budgetLeft > 0
+        ? await careerSyncService.processPendingCareers(Math.min(5, budgetLeft), {
+            maxRequests: budgetLeft,
+          })
+        : { ...EMPTY_BATCH_SUMMARY };
+    budgetLeft = Math.max(0, budgetLeft - careers.requestsUsed);
+
+    const titles =
+      budgetLeft > 0
+        ? await titlesSyncService.processPendingTitles(Math.min(5, budgetLeft), {
+            maxRequests: budgetLeft,
+          })
+        : { ...EMPTY_BATCH_SUMMARY };
+    budgetLeft = Math.max(0, budgetLeft - titles.requestsUsed);
+
+    const backfills =
+      budgetLeft > 0
+        ? await matchSyncService.processPendingBackfills(Math.min(2, budgetLeft), {
+            maxRequests: budgetLeft,
+          })
+        : { ...EMPTY_BATCH_SUMMARY };
+    budgetLeft = Math.max(0, budgetLeft - backfills.requestsUsed);
+
+    // Phase 2: Background Top 100 pending profiles, strictly capped so old jobs never drain daily quota
+    const bgLimit = Math.min(maxBackgroundProfiles, budgetLeft);
+    const bgProfiles =
+      bgLimit > 0
+        ? await profileSyncService.processPendingProfiles(bgLimit, {
+            maxRequests: bgLimit,
+          })
+        : { ...EMPTY_BATCH_SUMMARY };
+
+    const profiles: WorkerBatchSummary = {
+      processed: top5Profiles.processed + bgProfiles.processed,
+      succeeded: top5Profiles.succeeded + bgProfiles.succeeded,
+      failed: top5Profiles.failed + bgProfiles.failed,
+      requestsUsed: top5Profiles.requestsUsed + bgProfiles.requestsUsed,
+    };
+
+    const totalRequestsUsed =
+      profiles.requestsUsed +
+      careers.requestsUsed +
+      titles.requestsUsed +
+      backfills.requestsUsed;
+
+    console.log(
+      `[ScheduledReconcile] Completed within runBudget=${runBudget}: used=${totalRequestsUsed} (profiles=${profiles.requestsUsed}, careers=${careers.requestsUsed}, titles=${titles.requestsUsed}, backfills=${backfills.requestsUsed})`
+    );
+
+    return {
+      runBudget,
+      remainingDailyBefore,
+      safetyBuffer,
+      totalRequestsUsed,
+      profiles,
+      careers,
+      titles,
+      backfills,
     };
   }
 }

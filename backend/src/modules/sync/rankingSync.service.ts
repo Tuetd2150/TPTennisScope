@@ -17,6 +17,7 @@ export interface RankingSyncResult {
   rankingDate: Date;
   totalSynced: number;
   changes: RankingMembershipChange;
+  top5Changes?: RankingMembershipChange;
 }
 
 /**
@@ -83,8 +84,9 @@ export class RankingSyncService extends SyncService {
 
       console.log(`[RankingSync] Processing ${rankings.length} rankings`);
 
-      // 2. Derive previous Top 100 external IDs from DB before updating
+      // 2. Derive previous Top 100 & Top 5 external IDs from DB before updating
       const previousTop100ExternalIds = await rankingRepository.getCurrentTop100ExternalIds();
+      const previousTop5ExternalIds = await rankingRepository.getCurrentTop5ExternalIds();
 
       // 3. Filter valid top 100 items (rank <= 100)
       const validRankings = rankings
@@ -103,10 +105,16 @@ export class RankingSyncService extends SyncService {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const newTop100ExternalIds = new Set<number>(validRankings.map((item: any) => Number(item.player?.id ?? item.playerId)));
 
-      // 4. Compute ENTER / STAY / LEAVE changes
+      // 4. Compute ENTER / STAY / LEAVE changes for Top 100 and Dynamic Top 5
       const changes = computeTop100MembershipChanges(previousTop100ExternalIds, newTop100ExternalIds);
       const enteredSet = new Set(changes.entered);
       const stayedSet = new Set(changes.stayed);
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const newTop5Rankings = validRankings.filter((item: any) => Number(item?.position ?? item?.rank) <= 5);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const newTop5ExternalIds = new Set<number>(newTop5Rankings.map((item: any) => Number(item.player?.id ?? item.playerId)));
+      const top5Changes = computeTop100MembershipChanges(previousTop5ExternalIds, newTop5ExternalIds);
 
       let syncedCount = 0;
       let rankingPayloadCountryCount = 0;
@@ -165,13 +173,6 @@ export class RankingSyncService extends SyncService {
             undefined,
             30
           );
-          // Queue avatar sync job for newly entered player
-          await syncRepository.createJobIfNeeded(
-            SyncJobType.PLAYER_IMAGE,
-            player.externalId.toString(),
-            { rank: position, name: player.name },
-            30
-          );
         } else if (stayedSet.has(externalId)) {
           // If player STAYED: queue profile refresh only with reasonable cooldown
           await syncRepository.createJobIfNeeded(
@@ -185,9 +186,23 @@ export class RankingSyncService extends SyncService {
         syncedCount++;
       }
 
-      // 5. Track players who LEFT Top 100
+      // 5. Track players who LEFT Top 100 & Top 5
       for (const leftExternalId of changes.left) {
         console.log(`[RankingSync] Player (${leftExternalId}) LEFT Top 100. Retaining all historical data.`);
+      }
+      for (const leftTop5Id of top5Changes.left) {
+        console.log(`[RankingSync] Player (${leftTop5Id}) LEFT Dynamic Top 5. Retaining all historical profile, career, titles, and match data.`);
+      }
+
+      // 6. Handle Dynamic Top 5 ENTERED: audit and queue enrichment jobs
+      for (const enteredId of top5Changes.entered) {
+        console.log(`[RankingSync] Player (${enteredId}) ENTERED Dynamic Top 5. Ensuring complete profile, career, titles, and season data.`);
+        await this.auditAndQueueTop5Player(enteredId, rankingDate, 'ENTERED');
+      }
+
+      // 7. Handle Dynamic Top 5 STAYED: check for missing gaps (including season backfill) & enforce freshness policy
+      for (const stayedId of top5Changes.stayed) {
+        await this.auditAndQueueTop5Player(stayedId, rankingDate, 'STAYED');
       }
 
       if (syncedCount === 0) {
@@ -201,6 +216,9 @@ export class RankingSyncService extends SyncService {
 
       console.log(
         `[RankingSync] Successfully synced ${syncedCount} players. Changes: entered=${changes.entered.length}, stayed=${changes.stayed.length}, left=${changes.left.length}`
+      );
+      console.log(
+        `[RankingSync] Top 5 Changes: entered=${top5Changes.entered.length}, stayed=${top5Changes.stayed.length}, left=${top5Changes.left.length}`
       );
       console.log(
         `[RankingSync] Country coverage from ranking payload: ${rankingPayloadCountryCount}/${syncedCount}`
@@ -263,13 +281,11 @@ export class RankingSyncService extends SyncService {
         }
       }
 
-      // Note: Automatic avatar downloading for ENTERED players is paused/feature-gated
-      // pending validation of a working remote avatar source. Jobs remain safely PENDING.
-
       return {
         rankingDate,
         totalSynced: syncedCount,
         changes,
+        top5Changes,
       };
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
@@ -281,6 +297,123 @@ export class RankingSyncService extends SyncService {
 
       console.error('[RankingSync] Failed:', error);
       throw error;
+    }
+  }
+
+  /**
+   * Audits a Dynamic Top 5 player (ENTERED or STAYED) and queues any missing or stale
+   * Profile, Career, Titles, or Season Backfill jobs without duplicating active/recent jobs.
+   */
+  private async auditAndQueueTop5Player(
+    externalId: number,
+    rankingDate: Date,
+    membership: 'ENTERED' | 'STAYED'
+  ): Promise<void> {
+    const p = await prisma.player.findUnique({
+      where: { externalId },
+      include: { careerStat: true, titles: true },
+    });
+
+    if (membership === 'STAYED' && !p) {
+      return;
+    }
+
+    const freshnessDays = membership === 'ENTERED' ? 7 : 14;
+    const freshnessMs = freshnessDays * 24 * 60 * 60 * 1000;
+    const prefix = membership === 'ENTERED' ? 'TOP5_ENTERED' : 'TOP5_STAYED';
+
+    // 1. Profile: static biological fields. Only queue if missing.
+    if (!p?.birthday || !p?.countryCode || p?.turnedPro == null) {
+      await syncRepository.createJobIfNeeded(
+        SyncJobType.PLAYER_PROFILE,
+        String(externalId),
+        {
+          reason:
+            membership === 'ENTERED'
+              ? 'TOP5_ENTERED_PROFILE'
+              : 'TOP5_STAYED_PROFILE_MISSING',
+          priority: 1,
+        },
+        7
+      );
+    }
+
+    // 2. Career: queue if missing, or refresh if older than freshnessDays
+    if (!p?.careerStat) {
+      await syncRepository.createJobIfNeeded(
+        SyncJobType.PLAYER_CAREER,
+        String(externalId),
+        {
+          reason:
+            membership === 'ENTERED'
+              ? 'TOP5_ENTERED_CAREER'
+              : 'TOP5_STAYED_CAREER_MISSING',
+          priority: 1,
+        },
+        freshnessDays
+      );
+    } else if (Date.now() - p.careerStat.updatedAt.getTime() > freshnessMs) {
+      await syncRepository.createJobIfNeeded(
+        SyncJobType.PLAYER_CAREER,
+        String(externalId),
+        {
+          reason: `${prefix}_CAREER_${membership === 'ENTERED' ? 'REFRESH' : 'FRESHNESS'}`,
+          priority: 2,
+        },
+        freshnessDays
+      );
+    }
+
+    // 3. Titles: queue if missing, or refresh if older than freshnessDays
+    if (!p?.titles || p.titles.length === 0) {
+      await syncRepository.createJobIfNeeded(
+        SyncJobType.PLAYER_TITLES,
+        String(externalId),
+        {
+          reason:
+            membership === 'ENTERED'
+              ? 'TOP5_ENTERED_TITLES'
+              : 'TOP5_STAYED_TITLES_MISSING',
+          priority: 1,
+        },
+        freshnessDays
+      );
+    } else {
+      const oldestTitleUpdate = Math.min(...p.titles.map((t) => t.updatedAt.getTime()));
+      if (Date.now() - oldestTitleUpdate > freshnessMs) {
+        await syncRepository.createJobIfNeeded(
+          SyncJobType.PLAYER_TITLES,
+          String(externalId),
+          {
+            reason: `${prefix}_TITLES_${membership === 'ENTERED' ? 'REFRESH' : 'FRESHNESS'}`,
+            priority: 2,
+          },
+          freshnessDays
+        );
+      }
+    }
+
+    // 4. Season backfill if under baseline 10 matches for the ranking year
+    const currentYear = rankingDate.getFullYear();
+    const matchCount = p
+      ? await prisma.match.count({
+          where: {
+            matchDate: {
+              gte: new Date(`${currentYear}-01-01`),
+              lte: new Date(`${currentYear}-12-31T23:59:59.999Z`),
+            },
+            OR: [{ player1Id: p.id }, { player2Id: p.id }],
+          },
+        })
+      : 0;
+
+    if (matchCount < 10) {
+      await syncRepository.createJobIfNeeded(
+        SyncJobType.BACKFILL,
+        `${externalId}:${currentYear}`,
+        { reason: `${prefix}_SEASON_BACKFILL`, year: currentYear, priority: 1 },
+        freshnessDays
+      );
     }
   }
 }

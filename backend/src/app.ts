@@ -7,7 +7,6 @@ import { rankingRoutes } from './modules/rankings/ranking.routes';
 import { playerRoutes } from './modules/players/player.routes';
 import { matchRoutes } from './modules/matches/match.routes';
 import { cronRoutes } from './modules/cron/cron.routes';
-import path from 'path';
 
 const app = express();
 
@@ -50,9 +49,6 @@ app.use(
 
 app.use(express.json());
 app.use(requestLogger);
-
-// Serve cached player images (local fallback; persistent storage on cloud requires object store)
-app.use('/api/images/players', express.static(path.join(__dirname, '..', 'storage', 'player-images')));
 
 // Health check
 app.get('/api/health', (_req, res) => {

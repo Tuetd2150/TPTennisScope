@@ -275,39 +275,6 @@ class TennisApiClient {
       `/tennis/v2/atp/h2h/match-stats/${tournamentId}/${player1Id}/${player2Id}`
     );
   }
-
-  async getPlayerImage(
-    imagePath: string
-  ): Promise<Buffer> {
-    if (!this.isConfigured()) {
-      throw new ExternalApiError(
-        'RapidAPI key not configured'
-      );
-    }
-
-    const remaining =
-      await this.reserveRequest(
-        imagePath,
-        0
-      );
-
-    console.log(
-      `[TennisAPI] GET ${imagePath} (budget: ${remaining} remaining)`
-    );
-
-    const response =
-      await this.client.get(imagePath, {
-        responseType: 'arraybuffer',
-        headers: {
-          'x-rapidapi-key':
-            env.RAPIDAPI_KEY!,
-          'x-rapidapi-host':
-            env.RAPIDAPI_HOST,
-        },
-      });
-
-    return Buffer.from(response.data);
-  }
 }
 
 export const tennisApiClient =

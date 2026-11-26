@@ -1,8 +1,7 @@
-import fs from 'fs';
-import path from 'path';
 import { SyncService } from './sync.service';
 import { tennisApiClient } from '../../clients/tennisApi.client';
 import { playerRepository } from '../players/player.repository';
+import { rankingRepository } from '../rankings/ranking.repository';
 import { syncRepository } from './sync.repository';
 import { prisma } from '../../config/database';
 import {
@@ -15,11 +14,12 @@ import {
   parseWeight,
 } from '../../utils/tennisStats';
 import { normalizeCountryCode } from '../../utils/country';
+import { QuotaExhaustedError } from '../../utils/apiErrors';
 
 export class ProfileSyncService extends SyncService {
   async syncPlayerProfile(
     externalId: number,
-    options?: { fetchImage?: boolean; existingJobId?: number }
+    options?: { existingJobId?: number }
   ) {
     if (!(await this.checkBudget())) {
       throw new Error('[ProfileSync] API budget exhausted, stopping profile sync');
@@ -71,32 +71,9 @@ export class ProfileSyncService extends SyncService {
           ? new Date(profile.bestRank.date)
           : null;
 
-      // Image caching handling (only if explicitly enabled)
-      let imagePath: string | null = null;
-      const imageFileName = `${externalId}.png`;
-      const localImagePath = path.join(__dirname, '..', '..', '..', 'storage', 'player-images', imageFileName);
-      const publicImagePath = `/api/images/players/${imageFileName}`;
-
-      if (fs.existsSync(localImagePath)) {
-        imagePath = publicImagePath;
-      } else if (options?.fetchImage && (profile.imagePath || profile.image)) {
-        const remoteUrl = profile.imagePath || profile.image;
-        if (await this.checkBudget()) {
-          try {
-            const imageBuffer = await tennisApiClient.getPlayerImage(remoteUrl);
-            const dir = path.dirname(localImagePath);
-            if (!fs.existsSync(dir)) {
-              fs.mkdirSync(dir, { recursive: true });
-            }
-            fs.writeFileSync(localImagePath, imageBuffer);
-            imagePath = publicImagePath;
-            console.log(`[ProfileSync] Cached image for ${profile.name} (${externalId})`);
-          } catch {
-            console.warn(`[ProfileSync] Image fetch failed or returned 404 for ${externalId}, using placeholder fallback`);
-            imagePath = null;
-          }
-        }
-      }
+      // Avatar local caching removed (Vercel Serverless ephemeral filesystem).
+      // Preserved as null until cloud object storage is integrated.
+      const imagePath: string | null = null;
 
       const upserted = await playerRepository.upsertFullProfile(
         externalId,
@@ -170,11 +147,19 @@ export class ProfileSyncService extends SyncService {
           ? error.message
           : String(error);
 
-      await syncRepository.updateJob(job.id, {
-        status: SyncJobStatus.FAILED,
-        errorMessage: message,
-        finishedAt: new Date(),
-      });
+      if (error instanceof QuotaExhaustedError) {
+        await syncRepository.updateJob(job.id, {
+          status: SyncJobStatus.PENDING,
+          errorMessage: message,
+          finishedAt: null,
+        });
+      } else {
+        await syncRepository.updateJob(job.id, {
+          status: SyncJobStatus.FAILED,
+          errorMessage: message,
+          finishedAt: new Date(),
+        });
+      }
 
       console.error(
         `[ProfileSync] Failed ${externalId}:`,
@@ -185,16 +170,45 @@ export class ProfileSyncService extends SyncService {
     }
   }
 
-  async processPendingProfiles(limit: number = 10) {
-    const jobs = await syncRepository.getPendingJobs(
+  async processPendingProfiles(
+    limit: number = 10,
+    options?: { onlyTop5?: boolean; maxRequests?: number }
+  ): Promise<{
+    processed: number;
+    succeeded: number;
+    failed: number;
+    requestsUsed: number;
+  }> {
+    const maxRequests = options?.maxRequests ?? limit;
+    if (limit <= 0 || maxRequests <= 0) {
+      return { processed: 0, succeeded: 0, failed: 0, requestsUsed: 0 };
+    }
+
+    // 1. Prioritize pending profile jobs for current Dynamic Top 5 players
+    let top5ExternalIds = new Set<number>();
+    try {
+      top5ExternalIds = await rankingRepository.getCurrentTop5ExternalIds();
+    } catch {
+      // Graceful fallback if rankings snapshot is not yet populated
+    }
+
+    const jobs = await syncRepository.getPrioritizedPendingJobs(
       SyncJobType.PLAYER_PROFILE,
-      limit
+      Array.from(top5ExternalIds).map(String),
+      limit,
+      { onlyPrioritized: options?.onlyTop5 }
     );
 
+    let processed = 0;
+    let succeeded = 0;
+    let failed = 0;
+    let requestsUsed = 0;
+    const seenKeys = new Set<string>();
+
     for (const job of jobs) {
-      if (!(await this.checkBudget())) {
+      if (requestsUsed >= maxRequests || !(await this.checkBudget())) {
         console.log(
-          '[ProfileSync] API budget exhausted, stopping profile sync'
+          '[ProfileSync] Run cap or API budget exhausted, stopping profile sync'
         );
         break;
       }
@@ -203,17 +217,37 @@ export class ProfileSyncService extends SyncService {
         continue;
       }
 
+      if (seenKeys.has(job.targetKey)) {
+        await syncRepository.updateJob(job.id, {
+          status: SyncJobStatus.COMPLETED,
+          requestsUsed: 0,
+          errorMessage: 'Deduplicated duplicate pending PLAYER_PROFILE job',
+          finishedAt: new Date(),
+        });
+        continue;
+      }
+      seenKeys.add(job.targetKey);
+
       const externalId = parseInt(job.targetKey, 10);
+      processed++;
 
       try {
         await this.syncPlayerProfile(externalId, {
-          fetchImage: false,
           existingJobId: job.id,
         });
-      } catch {
-        // Individual failure logged inside syncPlayerProfile
+        succeeded++;
+        requestsUsed++;
+      } catch (err: unknown) {
+        if (err instanceof QuotaExhaustedError) {
+          console.log('[ProfileSync] Quota exhausted mid-run, stopping profile sync');
+          break;
+        }
+        failed++;
+        requestsUsed++;
       }
     }
+
+    return { processed, succeeded, failed, requestsUsed };
   }
 
   /**
@@ -301,9 +335,7 @@ export class ProfileSyncService extends SyncService {
 
       console.log(`[ProfileSync] Fetching Profile fallback for ${player.name} (${player.externalId})...`);
       try {
-        const updated = await this.syncPlayerProfile(player.externalId, {
-          fetchImage: false,
-        });
+        const updated = await this.syncPlayerProfile(player.externalId);
         requestsUsed++;
 
         if (updated.countryCode) {
@@ -443,9 +475,7 @@ export class ProfileSyncService extends SyncService {
 
       console.log(`[ProfileSync] Fetching Profile for ${player.name} (${player.externalId}) to obtain birthday/age...`);
       try {
-        const updated = await this.syncPlayerProfile(player.externalId, {
-          fetchImage: false,
-        });
+        const updated = await this.syncPlayerProfile(player.externalId);
         requestsUsed++;
 
         if (updated.birthday) {

@@ -9,6 +9,9 @@ import { env } from '../src/config/env';
 import { rankingSyncService } from '../src/modules/sync/rankingSync.service';
 import { matchSyncService } from '../src/modules/sync/matchSync.service';
 import { profileSyncService } from '../src/modules/sync/profileSync.service';
+import { careerSyncService } from '../src/modules/sync/careerSync.service';
+import { titlesSyncService } from '../src/modules/sync/titlesSync.service';
+import { tennisApiClient } from '../src/clients/tennisApi.client';
 
 describe('Vercel Schedules Private Functions & Security Gates', () => {
   beforeEach(() => {
@@ -160,24 +163,48 @@ describe('Vercel Schedules Private Functions & Security Gates', () => {
       (env as any).ENABLE_PRODUCTION_CRON = originalGate;
     });
 
-    it('should invoke mocked profile reconcile when gate is enabled', async () => {
+    it('should invoke mocked profile reconcile pipeline when gate is enabled', async () => {
       const originalGate = env.ENABLE_PRODUCTION_CRON;
       (env as any).ENABLE_PRODUCTION_CRON = true;
 
-      const mockData = {
-        processed: 10,
-        succeeded: 10,
+      vi.spyOn(tennisApiClient, 'getRemainingBudget').mockResolvedValue(40);
+
+      const mockSummary = {
+        processed: 2,
+        succeeded: 2,
         failed: 0,
-        remainingPending: 46,
+        requestsUsed: 2,
+      };
+      const emptySummary = {
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
         requestsUsed: 0,
       };
-      const processSpy = vi.spyOn(profileSyncService, 'processPendingProfiles').mockResolvedValue(mockData);
+
+      const processSpy = vi
+        .spyOn(profileSyncService, 'processPendingProfiles')
+        .mockResolvedValueOnce(emptySummary)
+        .mockResolvedValueOnce(mockSummary);
+      const careerSpy = vi.spyOn(careerSyncService, 'processPendingCareers').mockResolvedValue(emptySummary);
+      const titlesSpy = vi.spyOn(titlesSyncService, 'processPendingTitles').mockResolvedValue(emptySummary);
+      const backfillSpy = vi.spyOn(matchSyncService, 'processPendingBackfills').mockResolvedValue(emptySummary);
 
       const result = await runScheduledProfileReconcile();
 
       expect(result.executed).toBe(true);
-      expect(result.data).toEqual(mockData);
-      expect(processSpy).toHaveBeenCalledTimes(1);
+      expect(result.data).toMatchObject({
+        runBudget: 10,
+        totalRequestsUsed: 2,
+        profiles: mockSummary,
+        careers: emptySummary,
+        titles: emptySummary,
+        backfills: emptySummary,
+      });
+      expect(processSpy).toHaveBeenCalledTimes(2);
+      expect(careerSpy).toHaveBeenCalledTimes(1);
+      expect(titlesSpy).toHaveBeenCalledTimes(1);
+      expect(backfillSpy).toHaveBeenCalledTimes(1);
 
       (env as any).ENABLE_PRODUCTION_CRON = originalGate;
     });

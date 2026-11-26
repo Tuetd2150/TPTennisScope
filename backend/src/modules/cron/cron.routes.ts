@@ -92,8 +92,8 @@ const handleProfileCron = async (_req: Request, res: Response): Promise<void> =>
   console.log('[CronRoute] Initiating profile reconciliation cron job...');
   try {
     const lockResult = await dbLockService.withLock('tennisscope:sync:profile', async () => {
-      const { profileSyncService } = await import('../sync/profileSync.service');
-      return profileSyncService.processPendingProfiles();
+      const { playerEnrichmentService } = await import('../sync/playerEnrichment.service');
+      return playerEnrichmentService.runScheduledReconciliation();
     });
 
     if (!lockResult.executed) {

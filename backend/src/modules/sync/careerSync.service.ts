@@ -1,12 +1,14 @@
 import { SyncService } from './sync.service';
 import { tennisApiClient } from '../../clients/tennisApi.client';
 import { playerRepository } from '../players/player.repository';
+import { rankingRepository } from '../rankings/ranking.repository';
 import { syncRepository } from './sync.repository';
 import {
   SyncJobType,
   SyncJobStatus,
 } from '@prisma/client';
 import { normalizeCareerStats } from './normalizers';
+import { QuotaExhaustedError } from '../../utils/apiErrors';
 
 export class CareerSyncService extends SyncService {
   async syncPlayerCareer(externalId: number, existingJobId?: number) {
@@ -85,11 +87,19 @@ export class CareerSyncService extends SyncService {
           ? error.message
           : String(error);
 
-      await syncRepository.updateJob(job.id, {
-        status: SyncJobStatus.FAILED,
-        errorMessage: message,
-        finishedAt: new Date(),
-      });
+      if (error instanceof QuotaExhaustedError) {
+        await syncRepository.updateJob(job.id, {
+          status: SyncJobStatus.PENDING,
+          errorMessage: message,
+          finishedAt: null,
+        });
+      } else {
+        await syncRepository.updateJob(job.id, {
+          status: SyncJobStatus.FAILED,
+          errorMessage: message,
+          finishedAt: new Date(),
+        });
+      }
 
       console.error(
         `[CareerSync] Failed ${externalId}:`,
@@ -100,16 +110,44 @@ export class CareerSyncService extends SyncService {
     }
   }
 
-  async processPendingCareers(limit: number = 10) {
-    const jobs = await syncRepository.getPendingJobs(
+  async processPendingCareers(
+    limit: number = 10,
+    options?: { maxRequests?: number }
+  ): Promise<{
+    processed: number;
+    succeeded: number;
+    failed: number;
+    requestsUsed: number;
+  }> {
+    const maxRequests = options?.maxRequests ?? limit;
+    if (limit <= 0 || maxRequests <= 0) {
+      return { processed: 0, succeeded: 0, failed: 0, requestsUsed: 0 };
+    }
+
+    // 1. Prioritize pending career jobs for current Dynamic Top 5 players
+    let top5ExternalIds = new Set<number>();
+    try {
+      top5ExternalIds = await rankingRepository.getCurrentTop5ExternalIds();
+    } catch {
+      // Graceful fallback
+    }
+
+    const jobs = await syncRepository.getPrioritizedPendingJobs(
       SyncJobType.PLAYER_CAREER,
+      Array.from(top5ExternalIds).map(String),
       limit
     );
 
+    let processed = 0;
+    let succeeded = 0;
+    let failed = 0;
+    let requestsUsed = 0;
+    const seenKeys = new Set<string>();
+
     for (const job of jobs) {
-      if (!(await this.checkBudget())) {
+      if (requestsUsed >= maxRequests || !(await this.checkBudget())) {
         console.log(
-          '[CareerSync] API budget exhausted, stopping career sync'
+          '[CareerSync] Run cap or API budget exhausted, stopping career sync'
         );
         break;
       }
@@ -117,6 +155,17 @@ export class CareerSyncService extends SyncService {
       if (!job.targetKey) {
         continue;
       }
+
+      if (seenKeys.has(job.targetKey)) {
+        await syncRepository.updateJob(job.id, {
+          status: SyncJobStatus.COMPLETED,
+          requestsUsed: 0,
+          errorMessage: 'Deduplicated duplicate pending PLAYER_CAREER job',
+          finishedAt: new Date(),
+        });
+        continue;
+      }
+      seenKeys.add(job.targetKey);
 
       const externalId = Number(job.targetKey);
 
@@ -126,16 +175,26 @@ export class CareerSyncService extends SyncService {
           errorMessage: 'Invalid player externalId',
           finishedAt: new Date(),
         });
-
+        failed++;
         continue;
       }
 
+      processed++;
       try {
         await this.syncPlayerCareer(externalId, job.id);
-      } catch {
-        // Individual failure logged inside syncPlayerCareer
+        succeeded++;
+        requestsUsed++;
+      } catch (err: unknown) {
+        if (err instanceof QuotaExhaustedError) {
+          console.log('[CareerSync] Quota exhausted mid-run, stopping career sync');
+          break;
+        }
+        failed++;
+        requestsUsed++;
       }
     }
+
+    return { processed, succeeded, failed, requestsUsed };
   }
 }
 

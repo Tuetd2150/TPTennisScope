@@ -193,3 +193,36 @@ Alexander Zverev từng bị hiển thị `ITA` do một bản ghi minimal match
   1. Fix bằng targeted data repair đúng record bị ảnh hưởng, không viết logic runtime vá riêng cho một player (`if Zverev -> GER`).
   2. Bổ sung generic guard ở repository layer: Minimal Match/Results data tuyệt đối không được phép ghi đè `countryCode` đã có của player.
   3. Precedence thẩm quyền: Ranking provider payload > Profile provider payload > Existing trusted DB data > null.
+
+## 22. Serverless Ephemeral Filesystem & Persistent Storage Invariant
+
+Khi hệ thống chuyển dịch lên Vercel Serverless, filesystem của các Serverless Functions mang tính ephemeral (tạm thời, có thể mất hoặc bị cô lập giữa các invocation) và read-only ở nhiều tầng.
+- Mọi logic tải ảnh/file về local disk (ví dụ `storage/player-images/`) trở nên vô nghĩa và gây lỗi trên cloud.
+- Bài học:
+  1. Không lưu binary media hoặc dynamic asset vào local filesystem trên serverless.
+  2. Trường `imagePath` chỉ được kích hoạt khi có Cloud Object Storage (Vercel Blob, AWS S3, Cloudflare R2).
+  3. Mọi frontend component phải xử lý fallback mượt mà (icon/initials) khi `imagePath` là null.
+
+## 23. Dọn dẹp dứt điểm tính năng thử nghiệm (Experimental Feature Cleanup)
+
+Khi một thử nghiệm tính năng (như local avatar caching) bị huỷ bỏ hoặc không tương thích kiến trúc:
+- Nếu chỉ "tắt" bằng flag mà không dọn dẹp, hệ thống sẽ để lại orphan pending jobs, dead scripts trong `package.json`, dead tests, và dead routes.
+- Bài học:
+  1. Dọn dẹp toàn diện: code, scripts, static routes, dead tests, và dead disk directories.
+  2. Dọn sạch các `PENDING` jobs tồn đọng trong DB nhưng bảo toàn các `COMPLETED` jobs để giữ nguyên audit trail lịch sử.
+  3. Không để logic nền (như ranking sync khi ENTER Top 100) tiếp tục sinh ra jobs của tính năng đã ngừng.
+
+## 24. Duy trì tự động Dynamic Ranking Tiers & Hàng đợi ưu tiên (Dynamic Tier Automation & Priority Queueing)
+
+- Top 5 (hay Top 10, Top 100) là các vị trí thứ hạng động (dynamic ranking tiers), tuyệt đối không đồng nhất với các cá nhân cố định.
+- Khi ranking cập nhật theo lịch, hệ thống tự động tính toán tập hợp thay đổi ENTER / STAY / LEAVE cho từng tier.
+- Player ENTER tier: tự động audit độ phủ dữ liệu (Profile, Career, Titles, Season matches) và enqueue các job còn thiếu với cooldown an toàn (7 ngày) và độ ưu tiên cao (`priority: 1`).
+- Player LEAVE tier: bảo toàn 100% dữ liệu lịch sử (Profile, Career, Titles, Matches, Stats), chỉ thôi được ưu tiên tier cao nhất; không xóa bất kỳ bản ghi nào.
+- Hàng đợi xử lý (`profile-reconcile`): khi có nhiều job pending tồn đọng, bộ điều phối ưu tiên xử lý các job thuộc dynamic tier cao (Top 5) trước các đối tượng khác, đồng thời bảo đảm mọi job type được enqueue (`PLAYER_PROFILE`, `PLAYER_CAREER`, `PLAYER_TITLES`, `BACKFILL`) đều có worker tiêu thụ, khử trùng lặp `targetKey`, tái sử dụng `existingJobId`, và khi gặp `QuotaExhaustedError` phải trả job về `PENDING` (không đánh `FAILED` hay `COMPLETED` giả).
+- Giới hạn ngân sách gộp ở cấp schedule run: một cron chạy nhiều worker (`Profile`, `Career`, `Titles`, `Backfill`) phải bị khóa bởi **tổng budget chung của cả run** (`maxRunRequests`) kèm `safetyBuffer` chừa cho `match-sync` (4 lần/ngày) và `ranking-sync` (1 lần/ngày); tách pha ưu tiên Top 5 chạy trước và giới hạn số job nền Top 100 cũ mỗi run để tránh queue cũ nuốt hết quota 45 req/ngày.
+- Freshness policy theo loại dữ liệu: dữ liệu tĩnh (`birthday`, `countryCode`) chỉ bù khi thiếu; dữ liệu tích luỹ (`Career`, `Titles`) và kiểm tra thiếu season matches của Dynamic Top 5 phải được audit cho cả `ENTERED` lẫn `STAYED` (chu kỳ 7–14 ngày) để môi trường Cloud/Neon tự phát hiện và tự lấp đầy gap độc lập với dữ liệu local.
+- Phân trang có giới hạn `maxPages` trong `BACKFILL`: khi provider vẫn trả `hasNextPage = true` sau `maxPages`, tuyệt đối không đánh dấu job `COMPLETED`; phải giữ `PENDING` và lưu cursor `nextPage` vào `payload` (cả khi gặp `QuotaExhaustedError` giữa các trang) để các lần chạy sau nối tiếp sạch sẽ trên nền upsert idempotent.
+- Phân biệt logical call và HTTP retry attempts khi tính quota: ngay cả khi `match-sync` chặn pagination ở 1 trang (`pageSize=500`, 0 per-match stat calls), cơ chế retry của `TennisApiClient` (`MAX_RETRIES = 2` cho `500/502/503/504`/lỗi mạng) có thể dùng tới `1 + MAX_RETRIES = 3` quota reserves trong worst-case; tất cả đều đi qua `reserveRequest()`.
+- Điều kiện OR trong match tracking: trận đấu có ít nhất một tay vợt thuộc dynamic tier bắt buộc được ghi nhận, đảm bảo số liệu thi đấu luôn được cập nhật liên tục qua từng ngày.
+
+

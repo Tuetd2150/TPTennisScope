@@ -5,10 +5,11 @@ import { tournamentRepository } from '../tournaments/tournament.repository';
 import { playerRepository } from '../players/player.repository';
 import { rankingRepository } from '../rankings/ranking.repository';
 import { syncRepository } from './sync.repository';
-import { SyncJobType, SyncJobStatus } from '@prisma/client';
+import { Prisma, SyncJobType, SyncJobStatus } from '@prisma/client';
 import { isSinglesMatch, normalizeSurface } from '../../utils/tennisStats';
 import { env } from '../../config/env';
 import { normalizeMatchPlayerStats } from './normalizers';
+import { QuotaExhaustedError } from '../../utils/apiErrors';
 
 export interface MatchSyncResult {
   processed: number;
@@ -56,18 +57,57 @@ export class MatchSyncService {
   async backfillPlayerSeason(
     playerExternalId: number,
     year: number = 2026,
-    options?: { maxPages?: number }
-  ) {
+    options?: {
+      maxPages?: number;
+      existingJobId?: number;
+      startPage?: number;
+      existingPayload?: Record<string, unknown>;
+    }
+  ): Promise<{
+    totalMatches: number;
+    newMatches: number;
+    requestsUsed: number;
+    hasNextPage: boolean;
+    nextPage?: number | null;
+  }> {
     const maxPages = options?.maxPages ?? 1;
 
     if (!(await this.checkBudget(1))) {
       console.log('[MatchSync] No API budget remaining for player season backfill');
-      return { totalMatches: 0, newMatches: 0, requestsUsed: 0, hasNextPage: false };
+      return { totalMatches: 0, newMatches: 0, requestsUsed: 0, hasNextPage: false, nextPage: options?.startPage ?? null };
     }
 
+    let existingPayload: Record<string, unknown> = options?.existingPayload ?? {};
+    if (!options?.existingPayload && options?.existingJobId && options?.startPage === undefined) {
+      const existingJob = await prisma.syncJob.findUnique({
+        where: { id: options.existingJobId },
+        select: { payload: true },
+      });
+      if (
+        existingJob?.payload &&
+        typeof existingJob.payload === 'object' &&
+        !Array.isArray(existingJob.payload)
+      ) {
+        existingPayload = existingJob.payload as Record<string, unknown>;
+      }
+    }
+
+    const payloadNextPage = Number(existingPayload.nextPage);
+    const initialPage =
+      options?.startPage ??
+      (Number.isInteger(payloadNextPage) && payloadNextPage >= 1 ? payloadNextPage : 1);
+
     const targetKey = `${playerExternalId}:${year}`;
-    const job = await syncRepository.createJob(SyncJobType.BACKFILL, targetKey);
+    const job = options?.existingJobId
+      ? { id: options.existingJobId }
+      : await syncRepository.createJob(SyncJobType.BACKFILL, targetKey, {
+          year,
+          nextPage: initialPage,
+        });
     await syncRepository.updateJob(job.id, { status: SyncJobStatus.RUNNING, startedAt: new Date() });
+
+    let pageNo = initialPage;
+    let actualRequestsCount = 0;
 
     try {
       const existingTarget = await playerRepository.findByExternalId(playerExternalId);
@@ -78,21 +118,23 @@ export class MatchSyncService {
         });
       }
 
-      let pageNo = 1;
       let hasNextPage = true;
       let totalMatchesProcessed = 0;
       let totalMatchesInserted = 0;
-      let actualRequestsCount = 0;
+      let stoppedDueToBudget = false;
 
       while (hasNextPage) {
         if (!(await this.checkBudget())) {
           console.log('[MatchSync] Budget exhausted during past-matches pagination');
+          stoppedDueToBudget = true;
           break;
         }
 
         if (actualRequestsCount >= maxPages) {
           if (hasNextPage) {
-            console.warn(`[MatchSync] Past-matches pagination available, but stopped after ${actualRequestsCount} page(s) due to maxPages limit`);
+            console.warn(
+              `[MatchSync] Past-matches pagination continues at page ${pageNo}; pausing after ${actualRequestsCount} page(s) due to maxPages=${maxPages} cap`
+            );
           }
           break;
         }
@@ -116,9 +158,10 @@ export class MatchSyncService {
           ? response.matches
           : [];
 
-        hasNextPage = response?.hasNextPage === true || response?.data?.hasNextPage === true;
+        const rawHasNextPage = response?.hasNextPage === true || response?.data?.hasNextPage === true;
+        hasNextPage = rawHasNextPage && matches.length > 0;
 
-        console.log(`[MatchSync] Past-matches API returned ${matches.length} matches for player ${playerExternalId} (year ${year})`);
+        console.log(`[MatchSync] Past-matches API returned ${matches.length} matches for player ${playerExternalId} (year ${year}, page ${pageNo}, hasNextPage=${hasNextPage})`);
 
         for (const item of matches) {
           totalMatchesProcessed++;
@@ -239,8 +282,55 @@ export class MatchSyncService {
         pageNo++;
       }
 
+      if (hasNextPage) {
+        // More pages remain (stopped due to maxPages cap or API budget exhaustion):
+        // Keep job PENDING and persist cursor nextPage so the next run resumes cleanly.
+        const updatedPayload: Prisma.InputJsonValue = {
+          ...existingPayload,
+          year,
+          nextPage: pageNo,
+          pagesFetched: Number(existingPayload.pagesFetched ?? 0) + actualRequestsCount,
+          lastUpdatedAt: new Date().toISOString(),
+        };
+
+        await syncRepository.updateJob(job.id, {
+          status: SyncJobStatus.PENDING,
+          payload: updatedPayload,
+          requestsUsed: actualRequestsCount,
+          errorMessage: stoppedDueToBudget
+            ? `Paused at page ${pageNo} due to exhausted API budget`
+            : `Paused at page ${pageNo} due to maxPages=${maxPages} cap`,
+          finishedAt: null,
+        });
+
+        console.log(
+          `[MatchSync] Backfill paused for player ${playerExternalId} (${year}): processed=${totalMatchesProcessed}, inserted/updated=${totalMatchesInserted}, nextPage=${pageNo}, requestsUsed=${actualRequestsCount}`
+        );
+
+        return {
+          totalMatches: totalMatchesProcessed,
+          newMatches: totalMatchesInserted,
+          requestsUsed: actualRequestsCount,
+          hasNextPage: true,
+          nextPage: pageNo,
+        };
+      }
+
+      const completedPayload: Prisma.InputJsonValue | undefined =
+        Object.keys(existingPayload).length > 0
+          ? {
+              ...existingPayload,
+              year,
+              nextPage: null,
+              pagesFetched: Number(existingPayload.pagesFetched ?? 0) + actualRequestsCount,
+              lastUpdatedAt: new Date().toISOString(),
+            }
+          : undefined;
+
       await syncRepository.updateJob(job.id, {
         status: SyncJobStatus.COMPLETED,
+        ...(completedPayload ? { payload: completedPayload } : {}),
+        errorMessage: null,
         finishedAt: new Date(),
         requestsUsed: actualRequestsCount,
       });
@@ -250,16 +340,33 @@ export class MatchSyncService {
         totalMatches: totalMatchesProcessed,
         newMatches: totalMatchesInserted,
         requestsUsed: actualRequestsCount,
-        hasNextPage: Boolean(hasNextPage && actualRequestsCount >= maxPages),
+        hasNextPage: false,
+        nextPage: null,
       };
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`[MatchSync] Backfill failed for player ${playerExternalId}:`, message);
-      await syncRepository.updateJob(job.id, {
-        status: SyncJobStatus.FAILED,
-        errorMessage: message,
-        finishedAt: new Date(),
-      });
+      if (error instanceof QuotaExhaustedError) {
+        await syncRepository.updateJob(job.id, {
+          status: SyncJobStatus.PENDING,
+          payload: {
+            ...existingPayload,
+            year,
+            nextPage: pageNo,
+            pagesFetched: Number(existingPayload.pagesFetched ?? 0) + Math.max(0, actualRequestsCount - 1),
+            lastUpdatedAt: new Date().toISOString(),
+          } as Prisma.InputJsonValue,
+          requestsUsed: Math.max(0, actualRequestsCount - 1),
+          errorMessage: message,
+          finishedAt: null,
+        });
+      } else {
+        await syncRepository.updateJob(job.id, {
+          status: SyncJobStatus.FAILED,
+          errorMessage: message,
+          finishedAt: new Date(),
+        });
+      }
       throw error;
     }
   }
@@ -595,6 +702,117 @@ export class MatchSyncService {
 
     const yesterdayStr = `${year}-${month}-${day}`;
     await this.sync(yesterdayStr);
+  }
+
+  /**
+   * Processes queued player season BACKFILL jobs, prioritizing Current Dynamic Top 5 players.
+   * Strictly bounded by job limit, request cap, and real-time quota guard.
+   */
+  async processPendingBackfills(
+    limit: number = 2,
+    options?: { maxRequests?: number }
+  ): Promise<{
+    processed: number;
+    succeeded: number;
+    failed: number;
+    requestsUsed: number;
+  }> {
+    const maxRequests = options?.maxRequests ?? limit;
+    if (limit <= 0 || maxRequests <= 0) {
+      return { processed: 0, succeeded: 0, failed: 0, requestsUsed: 0 };
+    }
+
+    let top5ExternalIds = new Set<number>();
+    try {
+      top5ExternalIds = await rankingRepository.getCurrentTop5ExternalIds();
+    } catch {
+      // Graceful fallback if snapshot is unavailable
+    }
+
+    const pendingJobs = await syncRepository.getPendingJobs(SyncJobType.BACKFILL, 25);
+    const prioritized = [...pendingJobs].sort((a, b) => {
+      const aExtId = Number(a.targetKey?.split(':')[0]);
+      const bExtId = Number(b.targetKey?.split(':')[0]);
+      const aTop5 = top5ExternalIds.has(aExtId) ? 0 : 1;
+      const bTop5 = top5ExternalIds.has(bExtId) ? 0 : 1;
+      return aTop5 - bTop5;
+    });
+
+    let processed = 0;
+    let succeeded = 0;
+    let failed = 0;
+    let requestsUsed = 0;
+    const seenTargetKeys = new Set<string>();
+
+    for (const job of prioritized) {
+      if (processed >= limit || requestsUsed >= maxRequests || !(await this.checkBudget(1))) {
+        console.log('[MatchSync] Run cap or API budget exhausted, stopping pending backfill processing');
+        break;
+      }
+
+      if (!job.targetKey) {
+        continue;
+      }
+
+      if (seenTargetKeys.has(job.targetKey)) {
+        await syncRepository.updateJob(job.id, {
+          status: SyncJobStatus.COMPLETED,
+          requestsUsed: 0,
+          errorMessage: 'Deduplicated duplicate pending BACKFILL job',
+          finishedAt: new Date(),
+        });
+        continue;
+      }
+      seenTargetKeys.add(job.targetKey);
+
+      const [extIdStr, yearStr] = job.targetKey.split(':');
+      const externalId = Number(extIdStr);
+      const year = yearStr ? Number(yearStr) : new Date().getFullYear();
+
+      if (!Number.isInteger(externalId) || !Number.isInteger(year)) {
+        await syncRepository.updateJob(job.id, {
+          status: SyncJobStatus.FAILED,
+          errorMessage: 'Invalid BACKFILL targetKey format (expected externalId:year)',
+          finishedAt: new Date(),
+        });
+        failed++;
+        continue;
+      }
+
+      const jobPayload =
+        job.payload && typeof job.payload === 'object' && !Array.isArray(job.payload)
+          ? (job.payload as Record<string, unknown>)
+          : {};
+      const parsedNextPage = Number(jobPayload.nextPage);
+      const startPage =
+        Number.isInteger(parsedNextPage) && parsedNextPage >= 1 ? parsedNextPage : 1;
+
+      processed++;
+      try {
+        const res = await this.backfillPlayerSeason(externalId, year, {
+          maxPages: 1,
+          existingJobId: job.id,
+          startPage,
+          existingPayload: jobPayload,
+        });
+        requestsUsed += res.requestsUsed;
+        if (res.requestsUsed > 0) {
+          succeeded++;
+        } else {
+          // Deferred before calling provider (e.g. budget ran out)
+          break;
+        }
+      } catch (err: unknown) {
+        if (err instanceof QuotaExhaustedError) {
+          console.log('[MatchSync] Quota exhausted mid-run, stopping pending backfill processing');
+          break;
+        }
+        failed++;
+        requestsUsed++;
+      }
+    }
+
+    return { processed, succeeded, failed, requestsUsed };
   }
 }
 

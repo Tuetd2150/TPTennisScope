@@ -38,10 +38,11 @@ export async function runScheduledProfileReconcile(): Promise<{
   const lockResult = await dbLockService.withLock(
     'tennisscope:sync:profile',
     async () => {
-      const { profileSyncService } = await import(
-        '../src/modules/sync/profileSync.service'
+      const { playerEnrichmentService } = await import(
+        '../src/modules/sync/playerEnrichment.service'
       );
-      return profileSyncService.processPendingProfiles();
+
+      return playerEnrichmentService.runScheduledReconciliation();
     }
   );
 

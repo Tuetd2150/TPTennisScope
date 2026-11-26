@@ -80,8 +80,8 @@ export function initScheduler(): {
       isProfileSyncRunning = true;
       console.log('[Scheduler] Running profile sync...');
       try {
-        const { profileSyncService } = await import('../modules/sync/profileSync.service');
-        await profileSyncService.processPendingProfiles();
+        const { playerEnrichmentService } = await import('../modules/sync/playerEnrichment.service');
+        await playerEnrichmentService.runScheduledReconciliation();
       } catch (error) {
         console.error('[Scheduler] Profile sync failed:', error);
       } finally {

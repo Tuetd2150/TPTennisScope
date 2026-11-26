@@ -58,6 +58,22 @@ Temporary scripts được phép cho audit/debug/rollout nhưng phải:
 - không để process nền;
 - được xóa sau task nếu không trở thành reusable tool.
 
+## Persistent storage trên Serverless
+
+- Filesystem của môi trường serverless (như Vercel Functions) mang tính ephemeral/read-only.
+- Tuyệt đối không thiết kế luồng tải/ghi file cục bộ (như avatar, media, report) lên filesystem serverless.
+- Dữ liệu media/file chỉ được lưu khi có giải pháp Cloud Object Storage bền vững (S3/R2/Vercel Blob). Khi chưa có, giữ URL hoặc null và dựa vào UI fallback.
+
+## Dọn dẹp tính năng thử nghiệm (Experimental cleanup)
+
+- Khi một tính năng thử nghiệm bị tạm dừng hoặc không khả thi trên kiến trúc mới, phải dọn dẹp sạch toàn bộ:
+  - dead scripts và script entries trong `package.json`;
+  - dead tests và stale test mocks;
+  - dead Express routes / static middleware;
+  - dead directories / placeholders trên filesystem;
+  - orphan PENDING jobs trong database (giữ lại COMPLETED để bảo toàn lịch sử audit).
+
+
 ## Regression validation
 
 Sau production change, chạy project scripts hiện có tương ứng với:

@@ -39,6 +39,13 @@ export class RankingRepository {
   }
 
   /**
+   * Returns a dynamic Set of externalIds for the current Top 5 players from the latest RankingSnapshot.
+   */
+  async getCurrentTop5ExternalIds(): Promise<Set<number>> {
+    return this.getCurrentTop100ExternalIds(5);
+  }
+
+  /**
    * Retrieves rankings for a specific date (useful for historical comparisons).
    */
   async getRankingsByDate(rankingDate: Date, limit: number = 100) {
